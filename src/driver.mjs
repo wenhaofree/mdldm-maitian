@@ -72,9 +72,18 @@ export async function links(project, ids) {
   if (mode === 'plugin') { const r = await bridge.panel('links', [project, ids], 600000); if (!r || !r.ok) throw new Error(r ? r.error : '没有响应'); return r.result; }
   return (await load()).pub.collectLinks(project, ids, {});
 }
-// 登录不需要插件代码：只开专用 Chrome 和页面（第一次还没装插件时也能用）
-export async function openForLogin(urls) { const shim = await import('./chrome-shim.mjs'); await shim.launchChrome({ foreground: true }); for (const u of urls) await shim.chrome.tabs.create({ url: u, active: true }); }
-export async function close() { if (lib) lib.shim.closeConnection(); }
+// 登录不需要插件代码：只开专用浏览器和页面（第一次还没装插件时也能用）
+let loginShim = null;
+export async function openForLogin(urls) {
+  const shim = (loginShim = await import('./chrome-shim.mjs'));
+  await shim.launchChrome({ foreground: true });
+  for (const u of urls) await shim.chrome.tabs.create({ url: u, active: true });
+  shim.keepTabsOnClose?.(true);
+}
+export async function close() {
+  if (lib) await lib.shim.closeConnection();
+  else if (loginShim) await loginShim.closeConnection();
+}
 // 页面截图（存档用），返回 JPEG Buffer
 export async function screenshot(tabId) {
   const params = { format: 'jpeg', quality: 70 };

@@ -5,6 +5,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { learnUrl, GROUP_URL } from './learn.mjs';
+import { detectBrowser } from './browser.mjs';
 const STORE_URL = 'https://chromewebstore.google.com/detail/eaaipbilkhibicihiollecmbpneikpnj';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -65,11 +66,8 @@ console.log('一、检查环境');
 const [maj, min] = process.versions.node.split('.').map(Number);
 if (maj > 22 || (maj === 22 && min >= 5)) ok(`Node.js ${process.versions.node}`); else { bad(`Node.js ${process.versions.node}，需要 22.5 以上（用到内置 node:sqlite）`); tip(`卡住了看这里：${GROUP_URL}`); process.exit(1); }
 if (!WIN && process.platform !== 'darwin') tip('目前只在 macOS 和 Windows 上实测过；其他系统需要自己改开机自启和 NAS 挂载部分');
-// Windows 上 Chrome 可能装在 Program Files、Program Files (x86) 或用户目录（只给自己装时）
-const chrome = (WIN
-  ? [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA].filter(Boolean).map(d => path.join(d, 'Google', 'Chrome', 'Application', 'chrome.exe'))
-  : ['/Applications/Google Chrome.app', path.join(os.homedir(), 'Applications/Google Chrome.app')]).find(fs.existsSync);
-chrome ? ok('Google Chrome') : bad('没找到 Google Chrome，请先安装');
+const browser = detectBrowser();
+browser.found ? ok(browser.name) : bad('没找到 EGO 浏览器 (ego lite) 或 Google Chrome，请先安装');
 let cf = false; try { execFileSync('which', ['cloudflared'], { stdio: 'pipe' }); cf = true; ok('cloudflared（可选，远程访问用）'); } catch { tip('没装 cloudflared：想在手机上远程看麦田，之后 brew install cloudflared'); }
 
 if (fs.existsSync(CFG) && !(await yes('\n已经有 config.json，要重新生成吗？（旧的会备份成 config.json.bak）', false))) {
@@ -111,7 +109,7 @@ if (process.platform === 'darwin' && await yes('装成开机自启的守护进�
   spawnSync(path.join(ROOT, 'scripts/install-launchd.sh'), cf && await yes('顺带装远程访问隧道（cloudflared）？', false) ? ['--tunnel'] : [], { stdio: 'inherit' });
 }
 const enableWindowsAutostart = await askWindowsAutostart();
-if (chrome && await yes('现在打开专用 Chrome：先从应用商店添加麦田发布助手，再登录各平台？（每个平台扫码或登录一次）')) {
+if (browser.found && await yes('现在打开专用浏览器（默认 EGO）：先从应用商店添加麦田发布助手，再登录各平台？（每个平台扫码或登录一次）')) {
   spawnSync(process.execPath, [path.join(ROOT, 'src/hub.mjs'), 'login'], { stdio: 'inherit' });
 }
 const windowsStart = enableWindowsAutostart && installWindowsAutostart()

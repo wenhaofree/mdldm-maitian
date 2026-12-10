@@ -4,15 +4,22 @@ import { spawn, execFileSync } from 'node:child_process';
 import os from 'node:os'; import path from 'node:path'; import fs from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { config } from './feishu.mjs';
+import { detectBrowser, findEgoCli, resolveBrowserBin } from './browser.mjs';
+import { createEgoConnection } from './ego-bridge.mjs';
 
 const profileOf = (settings) => path.resolve((settings.chromeProfile || '~/publish-hub/chrome-profile').replace(/^~(?=\/|$)/, os.homedir()));
 export const PROFILE = profileOf(config);
-const BIN = process.platform === 'win32'
-  ? ([process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA, 'C:\\Program Files'].filter(Boolean).map(d => path.join(d, 'Google', 'Chrome', 'Application', 'chrome.exe')).find(p => fs.existsSync(p)) || 'chrome.exe')
-  : '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const browserPath = config.browserPath || config.chromePath;
+const BIN = resolveBrowserBin({ browserPath });
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const context = new AsyncLocalStorage(), connections = new Map(), owners = new Map();
 let nextTab = 1000;
+function shouldUseEgoBridge(port, profile) {
+  if ((process.env.MAITIAN_BROWSER_MODE || config.browserMode) === 'isolated') return false;
+  if (port !== (config.chromePort || 9333) || profile !== PROFILE) return false;
+  if (!detectBrowser({ browserPath }).isEgo) return false;
+  return Boolean(findEgoCli());
+}
 function connection(options = config) {
   const port = options.chromePort || 9333, profile = profileOf(options);
   const key = `${port}\0${profile}`;
@@ -24,7 +31,11 @@ const owner = (id) => { const c = owners.get(id); if (!c) throw new Error(`No ta
 export const withBrowser = (options, fn) => context.run(connection(options), fn);
 export const launchChrome = (options) => current().launchChrome(options);
 export const adoptTargets = (re) => current().adoptTargets(re);
-export function closeConnection() { for (const c of connections.values()) c.closeConnection(); connections.clear(); }
+export const keepTabsOnClose = (keep = true) => current().keepTabsOnClose?.(keep);
+export async function closeConnection(opts) {
+  await Promise.all([...connections.values()].map(c => c.closeConnection(opts)));
+  connections.clear();
+}
 
 export const chrome = {
   runtime: { id: 'publish-hub' },
@@ -46,7 +57,7 @@ export const chrome = {
 
 function createConnection(PORT, PROFILE) {
 
-let ws = null, seq = 0;
+let ws = null, seq = 0, egoBackend = null, backendCheck = null;
 const waiting = new Map();            // id -> {resolve, reject}
 const tabs = new Map();               // tabId -> {targetId, sessionId}
 const byTarget = new Map();           // targetId -> tabId
@@ -56,8 +67,23 @@ const version = () => fetch(`http://127.0.0.1:${PORT}/json/version`, { signal: A
   return r.json();
 });
 
-// 启动专用 Chrome（已经在跑就直接用）。foreground=true 时把窗口带到前台（登录用）
+async function pickBackend() {
+  if (egoBackend) return egoBackend;
+  if (!backendCheck) {
+    backendCheck = (async () => {
+      if (await version().then(() => true, () => false)) return null;
+      if (!shouldUseEgoBridge(PORT, PROFILE)) return null;
+      const cli = findEgoCli();
+      return (egoBackend = createEgoConnection({ cli, profileId: config.egoProfileId, browserPath, owners, nextTabRef: () => nextTab++ }));
+    })();
+  }
+  return backendCheck;
+}
+
+// 启动专用浏览器（若已配好本机 EGO 浏览器且未启用隔离 CDP，则直接复用已有 EGO 浏览器）。
 async function launchChrome({ foreground = false } = {}) {
+  const ego = await pickBackend();
+  if (ego) return ego.launchChrome({ foreground });
   try { await version(); } catch {
     fs.mkdirSync(PROFILE, { recursive: true });
     const args = [`--user-data-dir=${PROFILE}`, `--remote-debugging-port=${PORT}`, '--remote-debugging-address=127.0.0.1', '--no-first-run', '--no-default-browser-check',
@@ -121,38 +147,52 @@ const chrome = {
   runtime: { id: 'publish-hub' },
   scripting: { executeScript: async () => { throw new Error('专用 Chrome 里不支持 scripting'); } },
   tabs: {
-    async create({ url, active = false }) {
+    async create(options) {
+      const ego = await pickBackend();
+      if (ego) return ego.chrome.tabs.create(options);
+      const { url, active = false } = options;
       await connect();
       const { targetId } = await raw('Target.createTarget', { url: url || 'about:blank', background: !active });
       const id = nextTab++; tabs.set(id, { targetId }); byTarget.set(targetId, id); owners.set(id, api);
       return { id, url, windowId: 1 };
     },
     async get(id) {
+      if (egoBackend) return egoBackend.chrome.tabs.get(id);
       await connect();
       const { targetInfo } = await raw('Target.getTargetInfo', { targetId: tabOf(id).targetId });
       return { id, url: targetInfo.url, title: targetInfo.title, windowId: 1 };
     },
-    async query() { return []; },
-    async update(id, { active } = {}) { await connect(); if (active) await raw('Target.activateTarget', { targetId: tabOf(id).targetId }); return { id }; },
+    async query() { return egoBackend ? egoBackend.chrome.tabs.query() : []; },
+    async update(id, opts = {}) {
+      if (egoBackend) return egoBackend.chrome.tabs.update(id, opts);
+      await connect(); if (opts.active) await raw('Target.activateTarget', { targetId: tabOf(id).targetId }); return { id };
+    },
     async remove(ids) {
+      if (egoBackend) return egoBackend.chrome.tabs.remove(ids);
       await connect();
       for (const id of [].concat(ids)) { const t = tabs.get(id); if (!t) continue; await session(id).catch(() => {}); await raw('Target.closeTarget', { targetId: t.targetId }).catch(() => {}); tabs.delete(id); byTarget.delete(t.targetId); owners.delete(id); }
     },
   },
   debugger: {
     onDetach: { addListener() {} },
-    async attach({ tabId }) { await connect(); await session(tabId); },
+    async attach({ tabId }) { if (egoBackend) return egoBackend.chrome.debugger.attach({ tabId }); await connect(); await session(tabId); },
     async detach({ tabId } = {}) {
+      if (egoBackend) return egoBackend.chrome.debugger.detach({ tabId });
       const t = tabs.get(tabId);
       if (!t?.sessionId) return; // 没有这条标签的会话就停，避免误伤同连接的其他标签
       await raw('Target.detachFromTarget', { sessionId: t.sessionId });
       delete t.sessionId; // 下次 sendCommand 仍走 session()，sessionId 空了会重新 attach
     },
-    async sendCommand({ tabId }, method, params = {}) { await connect(); return raw(method, params, await session(tabId)); },
+    async sendCommand({ tabId }, method, params = {}) {
+      if (egoBackend) return egoBackend.chrome.debugger.sendCommand({ tabId }, method, params);
+      await connect(); return raw(method, params, await session(tabId));
+    },
   },
 };
 // 认领专用 Chrome 里已经开着的页面（别的进程填好的发帖页），返回本进程可用的 tabId
 async function adoptTargets(re) {
+  const ego = await pickBackend();
+  if (ego) return ego.adoptTargets(re);
   await connect();
   const { targetInfos } = await raw('Target.getTargets');
   return targetInfos.filter(t => t.type === 'page' && re.test(t.url)).map(t => {
@@ -161,11 +201,14 @@ async function adoptTargets(re) {
     return id;
   });
 }
-function closeConnection() {
+function keepTabsOnClose(keep = true) { egoBackend?.keepTabsOnClose(keep); }
+async function closeConnection(opts) {
+  if (egoBackend) { await egoBackend.closeConnection(opts); egoBackend = null; backendCheck = null; return; }
+  backendCheck = null;
   if (ws) { ws.onclose = null; ws.close(); ws = null; }
   for (const w of waiting.values()) { clearTimeout(w.timer); w.reject(new Error('专用 Chrome 连接已关闭')); } waiting.clear();
   for (const id of tabs.keys()) owners.delete(id); tabs.clear(); byTarget.clear();
 }
-const api = { chrome, launchChrome, adoptTargets, closeConnection };
+const api = { chrome, launchChrome, adoptTargets, closeConnection, keepTabsOnClose };
 return api;
 }

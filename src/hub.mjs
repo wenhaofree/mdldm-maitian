@@ -21,6 +21,7 @@ const board = (o) => boardSync(o).then((r) => { if (r) console.log('看板已同
 import { config, notify } from './feishu.mjs';
 import { collectFollowers } from './followers.mjs';
 import * as drv from './driver.mjs';
+import { resolveMacOpenApp } from './browser.mjs';
 import { SITE } from './site.mjs';
 import { learnOn, learnUrl, GROUP_URL } from './learn.mjs';
 import { validateProject } from './validate.mjs';
@@ -384,7 +385,7 @@ async function metricsReport(list, { accounts = true } = {}) {
 
 async function doctor(publishPlatforms) {
   const p = pluginInfo();
-  if (!p.dir) throw new Error(`还没装麦田发布助手：运行 node src/hub.mjs login，在专用 Chrome 里从应用商店添加（${STORE_URL}）`);
+  if (!p.dir) throw new Error(`还没装麦田发布助手：运行 node src/hub.mjs login，在专用 EGO 浏览器里从应用商店添加（${STORE_URL}）`);
   console.log(`麦田发布助手：${p.source === 'store' ? '商店版' : '本地'} ${p.version || ''}`);
   await drv.ensure();
   const only = opt('--only') ? opt('--only').split(',').filter(id => LOGIN_PAGES[id]) : null;
@@ -430,7 +431,7 @@ function startArticleJob(ep, pj) {
   const textf = path.join(path.dirname(logf), `x-article-${ep.id}.txt`); fs.writeFileSync(textf, x.text || '');
   try { execFileSync('lsof', ['-iTCP:8765', '-sTCP:LISTEN'], { stdio: 'pipe' }); }
   catch { spawn(process.execPath, ['tools/bridge-server.mjs'], { cwd: config.pluginDir, detached: true, stdio: 'ignore' }).unref(); }
-  try { execFileSync('open', ['-g', '-a', 'Google Chrome', `chrome-extension://${extId()}/sidepanel.html`], { stdio: 'pipe' }); } catch {}
+  try { execFileSync('open', ['-g', '-a', resolveMacOpenApp({ browserPath: config.browserPath || config.chromePath }), `chrome-extension://${extId()}/sidepanel.html`], { stdio: 'pipe' }); } catch {}
   const out = fs.openSync(logf, 'a');
   spawn('caffeinate', ['-dims', process.execPath, path.join(config.pluginDir, 'tools/x-article-quote.mjs'), '--draft', x.article, '--video', path.join(dir, pj.video || '成片.mp4'),
     '--text', textf, '--at', pj.schedule, '--prep', '20', '--hub-id', ep.id], { cwd: config.pluginDir, detached: true, stdio: ['ignore', out, out], env: { ...process.env, PUBLISH_HUB: path.resolve(path.dirname(logf), '..') } }).unref();
@@ -630,8 +631,8 @@ try {
     if (!ids.length) throw new Error('没有可打开的平台（都被停用了？）');
     const p = pluginInfo(), needStore = ids.some(canPublish) && p.source !== 'local' && !p.dir;
     await drv.openForLogin([...(needStore ? [STORE_URL] : []), ...ids.map(i => LOGIN_PAGES[i])]);
-    if (needStore) console.log(`第一步：在专用 Chrome 里的应用商店页面点「添加至 Chrome」，装上麦田发布助手（之后 Chrome 会自动更新它）`);
-    console.log(`专用 Chrome 已打开 ${ids.length} 个平台页面，登录完运行 hub doctor 检查`);
+    if (needStore) console.log(`第一步：在专用 EGO 浏览器里的应用商店页面点「添加至 Chrome」，装上麦田发布助手（之后浏览器会自动更新它）`);
+    console.log(`专用 EGO 浏览器已打开 ${ids.length} 个平台页面，登录完运行 hub doctor 检查`);
   }
   else if (cmd === 'metrics-accounts') { SKIP_METRICS = (opt('--skip') || '').split(','); await accountMetricsReport(); }
   else if (cmd === 'metrics-login') {
